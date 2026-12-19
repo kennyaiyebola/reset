@@ -18,6 +18,7 @@
     "seed": "npm run seed -w @reset/api",
     "reset:demo": "node --env-file-if-exists=.env apps/api/src/reset-demo.js",
     "test:contracts": "node --test tests/contracts.unit.js",
+    "test:reminder": "node --env-file-if-exists=.env apps/api/src/test-reminder.js",
     "test:resend": "node --env-file-if-exists=.env apps/api/src/test-resend.js"
   },
   "devDependencies": {
