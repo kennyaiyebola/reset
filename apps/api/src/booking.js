@@ -133,15 +133,17 @@ function bookingPayload(appointment) {
   return {id:appointment.id,version:appointment.version,guestToken:appointment.guestHash ? seal(signedGuest(appointment)) : null}
 }
 
+export function reminderJobKey(type,id,version,offset) {
+  return type+':'+id+':'+version+(offset===24?'':':'+offset)
+}
 export async function scheduleReminders(appointment,session=null) {
+  if (appointment.status!=='confirmed') return
   const payload=bookingPayload(appointment)
-  const key=appointment.id+':'+appointment.version
   for (const offset of config.reminderHours) {
     const due=new Date(+appointment.start-hours(offset))
     if (due<=new Date()) continue
-    const reminderKey=key+(offset===24?'':':'+offset)
-    await enqueue('reminder','reminder:'+reminderKey,{...payload,offset},session,due)
-    await enqueue('reminder-notice','reminder-notice:'+reminderKey,{id:appointment.id,version:appointment.version,offset},session,due)
+    await enqueue('reminder',reminderJobKey('reminder',appointment.id,appointment.version,offset),{...payload,offset},session,due)
+    await enqueue('reminder-notice',reminderJobKey('reminder-notice',appointment.id,appointment.version,offset),{id:appointment.id,version:appointment.version,offset},session,due)
   }
 }
 export async function bookingJobs(appointment,type,session) {
@@ -151,8 +153,8 @@ export async function bookingJobs(appointment,type,session) {
   appointment.calendarStatus='pending'
   await appointment.save({session})
   await enqueue('calendar','calendar:'+key,{id:appointment.id},session)
-  await Job.updateMany({type:{$in:['reminder','reminder-notice']},state:'queued','payload.id':appointment.id},{
-    $set:{state:'done'},$unset:{payload:1}
+  await Job.updateMany({type:{$in:['reminder','reminder-notice']},state:{$in:['queued','running']},'payload.id':appointment.id},{
+    $set:{state:'done'},$unset:{payload:1,leaseUntil:1,leaseId:1}
   },{session})
   if (type!=='cancellation') await scheduleReminders(appointment,session)
 }
@@ -165,8 +167,13 @@ export async function paymentNotice(appointment,type,reference,session) {
 }
 export async function changeBooking(req,session,kind,admin=false) {
   const appointment = await owned(req.params.id,req,session,admin)
+  if (kind==='cancel' && appointment.status==='cancelled') return appointmentView(appointment)
   if (kind==='cancel' && appointment.balancePaidAt) throw problem(409,'change_unavailable','The studio balance has already been recorded. This appointment cannot be cancelled online.')
-  if (appointment.status!=='confirmed' || (!admin && +appointment.start-Date.now()<hours((await policy(session)).changeHours))) {
+  if (appointment.status!=='confirmed') {
+    const message=appointment.status==='cancelled'?'This appointment has already been cancelled.':'Only confirmed appointments can be changed.'
+    throw problem(409,'change_unavailable',message)
+  }
+  if (!admin && +appointment.start-Date.now()<hours((await policy(session)).changeHours)) {
     throw problem(409,'change_unavailable','This appointment cannot be changed online. Late changes require studio review.')
   }
   if (kind==='reschedule') {

@@ -44,6 +44,7 @@ async function load() {
 }
 watch([mode,date],load)
 async function change(kind) {
+  if (busy.value) return
   busy.value=true
   error.value=''
   const chosen=times.value.find((entry)=>entry.start+'|'+entry.specialistId===selected.value)

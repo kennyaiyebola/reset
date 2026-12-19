@@ -52,3 +52,17 @@ The API and worker use REMINDER_HOURS from the backend environment, defaulting t
 Production API command npm run start -w @reset/api. Worker command npm run worker -w @reset/api. Set NODE_ENV=production, supply independent JWT_SECRET and ENCRYPTION_KEY, configure HTTPS WEB_ORIGIN, and use an Atlas or other MongoDB replica-set URI. The API defaults to binding 0.0.0.0 in production and reads the assigned PORT. Use a same-origin frontend proxy and verify Secure, HttpOnly, SameSite Strict refresh cookies. Separate cross-site origins require a cookie and CSRF review before rollout.
 
 Render free web services can suspend after inactivity and have an ephemeral filesystem. API wakeups are not a reliable reminder scheduler. A worker or approved scheduler must run and monitor due jobs independently before promising reminders. MongoDB stores bookings, payment state, jobs and in-app notifications. Production email never writes mock files. Recurring and overdue jobs remain subject to the worker and its configured grace period.
+
+### Test one reminder in local development
+
+1. Start Reset and sign in as the demo customer at delivered@resend.dev. Confirm a fictional appointment at least 25 hours away. Open its confirmation under Notifications and copy the appointment ID from the account page URL.
+2. Run the following command from the repository root. Replace the placeholder with that ID. The output includes the email job status and the simulator message ID when Resend accepts it.
+
+   ```powershell
+   npm run test:reminder -- <appointment-id> 24
+   ```
+
+3. Check the customer notification inbox and the Resend Emails dashboard. Run the same command again to verify that neither channel delivers a duplicate.
+4. Reschedule to another time at least 25 hours away. Run the command with the same ID and the 2-hour offset. Then cancel before the new 24-hour reminder and run the 24-hour command again. The cancelled booking is rejected, and the delivered notifications remain in the inbox.
+
+The command uses the normal persisted jobs and delivery handlers. It advances reminder eligibility for the selected job only, with real system time for worker leases. It requires the local Reset database, a future confirmed appointment and the delivered simulator address. No background jobs for other appointments are run by the command. The usual worker can stay active. Use the guest manage page URL for the appointment ID when testing guest email. A guest receives email without an in-app notification.

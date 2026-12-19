@@ -28,18 +28,24 @@ export const emailProvider={
 }
 function validReminder(appointment,{version,offset=24},now=Date.now()) {
   if (!config.reminderHours.includes(offset) || !appointment || appointment.version!==version || appointment.status!=='confirmed' || +appointment.start<=now) return false
-  const remaining=+appointment.start-now
   const originalTime=+appointment.start-hours(offset)
   const grace=offset<=2?hours(0.5):hours(2)
-  return remaining>0 && now<=originalTime+grace
+  return now>=originalTime && now<=originalTime+grace
 }
-async function reminderNotice(job) {
-  const appointment=await Appointment.findById(job.payload.id)
-  if (validReminder(appointment,job.payload)) {
-    await bookingNotice(appointment,'reminder',job.key)
-  }
+async function reminderNotice(job,reminderAt) {
+  await transaction(async (session)=>{
+    // Retiring a claimed reminder and writing its notice compete for the same job.
+    const result=await Job.updateOne({_id:job.id,leaseId:job.leaseId},{
+      $set:{state:'done'},$unset:{payload:1,leaseId:1,leaseUntil:1}
+    },{session})
+    if (!result.modifiedCount) return
+    const appointment=await Appointment.findById(job.payload.id).session(session)
+    if (validReminder(appointment,job.payload,reminderAt)) {
+      await bookingNotice(appointment,'reminder',job.key,session)
+    }
+  })
 }
-async function mail(job) {
+async function mail(job,reminderAt) {
   const {id,token,guestToken,version}=job.payload
   let to,subject,text,target
   if (token) {
@@ -53,7 +59,7 @@ async function mail(job) {
     target=link(job.type==='reset'?'/reset-password':'/verify-email',raw)
   } else {
     const appointment=await Appointment.findById(id)
-    if (!appointment || (job.type==='reminder' && !validReminder(appointment,{version,offset:job.payload.offset}))) return
+    if (!appointment || (job.type==='reminder' && !validReminder(appointment,{version,offset:job.payload.offset},reminderAt))) return
     if (!['cancellation','refund-confirmation','refund-pending','deposit'].includes(job.type) && appointment.status==='cancelled') return
     to=appointment.contact.email
     subject=job.type==='reminder'?(job.payload.offset===2?'Your Reset appointment is in two hours':job.payload.offset && job.payload.offset!==24?'Your Reset appointment is coming up':'Your Reset appointment is tomorrow'):subjects[job.type]
@@ -66,6 +72,7 @@ async function mail(job) {
     target=link(guestLink?'/manage/'+id:'/account',guestLink?unseal(guestToken):null)
   }
   const html='<p>'+escape(text).replaceAll('\n','<br>')+'</p><p><a href="'+escape(target)+'">Open Reset</a></p>'
+  if (job.type==='reminder' && !await Job.exists({_id:job.id,leaseId:job.leaseId,leaseUntil:{$gt:new Date()}})) return
   return emailProvider.send({to,subject,text:text+'\n'+target,html,idempotencyKey:job.key})
 }
 async function calendar(job) {
@@ -181,15 +188,22 @@ function contactMail(job) {
   })
 }
 
-export async function runJob() {
+export async function runJob({reminderKey,reminderAt}={}) {
   const now=new Date()
+  const due=reminderKey && reminderAt!==undefined?new Date(reminderAt):now
   const leaseId=randomUUID()
-  const job=await Job.findOneAndUpdate({$or:[{state:'queued',nextRun:{$lte:now}},{state:'running',leaseUntil:{$lte:now}}]},{$set:{state:'running',leaseId,leaseUntil:new Date(+now+120_000)},$inc:{attempts:1}},{sort:{nextRun:1},returnDocument:'after'})
+  const job=await Job.findOneAndUpdate({
+    ...(reminderKey?{key:reminderKey,type:{$in:['reminder','reminder-notice']}}:{}),
+    $or:[
+      {state:'queued',nextRun:{$lte:due}},
+      {state:'running',leaseUntil:{$lte:now},nextRun:{$lte:due}}
+    ]
+  },{$set:{state:'running',leaseId,leaseUntil:new Date(+now+120_000)},$inc:{attempts:1}},{sort:{nextRun:1},returnDocument:'after'})
   if (!job) return false
   const handlers={calendar,contact:contactMail,'reminder-notice':reminderNotice,'verify-payment':verify,refund,'verify-refund':refund,'google-revoke':revoke}
   const filter={_id:job.id,leaseId}
   try {
-    const delivery=await (handlers[job.type] || mail)(job)
+    const delivery=await (handlers[job.type] || mail)(job,reminderAt)
     if (delivery?.nextRun) {
       await Job.updateOne(filter,{$set:{state:'queued',nextRun:delivery.nextRun,attempts:0},$unset:{leaseUntil:1,leaseId:1}})
       return true
@@ -199,7 +213,7 @@ export async function runJob() {
   } catch (error) {
     const terminal=job.attempts>=8
     await transaction(async (session)=>{
-      const result=await Job.updateOne(filter,{$set:{state:terminal?'failed':'queued',nextRun:new Date(Date.now()+Math.min(2**job.attempts*15000,3600_000))},$unset:{leaseUntil:1,leaseId:1}},{session})
+      const result=await Job.updateOne(filter,{$set:{state:terminal?'failed':'queued',nextRun:new Date(Math.max(Date.now(),+job.nextRun)+Math.min(2**job.attempts*15000,3600_000))},$unset:{leaseUntil:1,leaseId:1}},{session})
       if (!result.matchedCount) return
       if (job.type==='calendar') {
         await Appointment.updateOne({_id:job.payload.id,calendarStatus:'retrying'},{$set:{calendarStatus:terminal?'failed':'retrying'}},{session})

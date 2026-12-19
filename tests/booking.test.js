@@ -9,7 +9,7 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import { app } from '../apps/api/src/app.js'
 import { config } from '../apps/api/src/config.js'
 import { archiveRetiredServices, seedCatalogue, syncCatalogueUpdates } from '../apps/api/src/catalogue.js'
-import { localDate, settle } from '../apps/api/src/booking.js'
+import { localDate, reminderJobKey, scheduleReminders, settle } from '../apps/api/src/booking.js'
 import { emailProvider, runJob } from '../apps/api/src/jobs.js'
 import { resendTestRecipients } from '../apps/api/src/providers.js'
 import bcrypt from 'bcryptjs'
@@ -44,7 +44,7 @@ async function expire(item) {
   await Lock.updateMany({appointmentId:item._id},{$set:{expiresAt:time}})
 }
 beforeAll(async()=>{
-  if (!process.env.TEST_MONGO_URI) mongo=await MongoMemoryReplSet.create({replSet:{count:1,storageEngine:'wiredTiger'}})
+  if (!process.env.TEST_MONGO_URI) mongo=await MongoMemoryReplSet.create({instanceOpts:[{launchTimeout:60_000}],replSet:{count:1,storageEngine:'wiredTiger',args:['--wiredTigerCacheSizeGB','0.25']}})
   const base=process.env.TEST_MONGO_URI || mongo.getUri()
   const isolated=base.replace(/^(mongodb(?:\+srv)?:\/\/[^/?]+)(?:\/[^?]*)?(\?.*)?$/,(_all,host,options)=>host+'/reset_test_'+randomUUID().replaceAll('-','')+(options||''))
   await connect(isolated)
@@ -124,12 +124,17 @@ test('the worker captures verification, reset and booking lifecycle mail',async(
     expect(confirmation.html).toContain('/manage/')
     const target=(await times())[0]
     const endpoint=path+'/appointments/'+item._id
+    const oldReminder=await Job.findOne({type:'reminder','payload.id':item._id})
+    await Job.updateOne({_id:oldReminder.id},{$set:{state:'running',leaseUntil:new Date(Date.now()+60_000),leaseId:'old-worker'}})
     await api.post(endpoint+'/reschedule').set(headers(item.guestToken)).send({start:target.start,specialistId:target.specialistId}).expect(200)
+    expect(await Job.exists({_id:oldReminder.id,state:'done',leaseId:{$exists:false}})).toBeTruthy()
     const reminders=await Job.find({type:'reminder','payload.id':item._id}).sort({createdAt:1})
     expect(reminders).toHaveLength(2)
     expect(reminders.map((job)=>job.nextRun.getTime()).sort()).toEqual([Date.parse(target.start)-86_400_000,Date.parse(target.start)-7_200_000])
     expect(await Job.countDocuments({type:'reminder-notice','payload.id':item._id})).toBe(2)
-    await Job.updateMany({_id:{$in:reminders.map((job)=>job._id)}},{$set:{nextRun:new Date(0)}})
+    for (const job of reminders) {
+      expect(await runJob({reminderKey:job.key,reminderAt:+job.nextRun})).toBe(true)
+    }
     await drain()
     const updated=await mail()
     expect(updated.some((message)=>message.subject==='Your Reset appointment has changed')).toBe(true)
@@ -241,7 +246,12 @@ test('reschedule conflict preserves locks and cancellation releases them',async(
   const target=(await times())[0]
   await api.post(base+'/reschedule').set(headers(first.guestToken)).send({start:target.start,specialistId:target.specialistId}).expect(200)
   expect((await Appointment.findById(first._id)).start.toISOString()).toBe(target.start)
-  await api.post(base+'/cancel').set(headers(first.guestToken)).send({}).expect(200)
+  const cancellations=await Promise.all([1,2].map(()=>api.post(base+'/cancel').set(headers(first.guestToken)).send({}).expect(200)))
+  expect(cancellations[1].body).toEqual(cancellations[0].body)
+  expect(cancellations[0].body.status).toBe('cancelled')
+  expect(await Job.countDocuments({key:{$regex:'^cancellation:'+first._id+':'}})).toBe(1)
+  const stale=await api.post(base+'/reschedule').set(headers(first.guestToken)).send({start:target.start,specialistId:target.specialistId}).expect(409)
+  expect(stale.body.error.message).toBe('This appointment has already been cancelled.')
   expect(await Lock.countDocuments({appointmentId:first._id})).toBe(0)
 })
 test('customer access, verified guest attachment, and refresh reuse',async()=>{
@@ -367,11 +377,11 @@ test('notifications are generated from booking settlement and private read state
   expect((await api.get(base).set(admin.auth).expect(200)).body.unreadCount).toBe(2)
   expect(await Notice.countDocuments({appointment:held._id})).toBe(4)
   const noticeJob=await Job.findOne({type:'reminder-notice','payload.id':held._id})
-  await Job.updateOne({_id:noticeJob.id},{$set:{nextRun:new Date(0)}})
-  expect(await runJob()).toBe(true)
+  expect(await runJob({reminderKey:noticeJob.key,reminderAt:+noticeJob.nextRun})).toBe(true)
   expect((await api.get(base+'?unread=true').set(customer.auth).expect(200)).body.items[0].type).toBe('reminder')
   await api.post(path+'/appointments/'+held._id+'/cancel').set({...headers(),...customer.auth}).send({}).expect(200)
   expect(await Job.countDocuments({type:{$in:['reminder','reminder-notice']},state:'queued','payload.id':held._id})).toBe(0)
+  expect((await api.get(base).set(customer.auth).expect(200)).body.items.some(({type})=>type==='reminder')).toBe(true)
 })
 
 test('calendar jobs recover expired leases, reconcile duplicates, update and delete independently of booking',async()=>{
@@ -808,4 +818,58 @@ describe('late payment and refund recovery',()=>{
       vi.unstubAllGlobals()
     }
   })
+})
+
+test('reminder retries, expired leases and overdue handling preserve independent delivery',async()=>{
+  const start=new Date(Date.now()+3*86400_000)
+  const customer=await User.create({name:'Reminder Customer',email:'reminder-fixture@example.test',password:'fixture'})
+  const appointment=await Appointment.create({
+    customer:customer.id,start,status:'confirmed',contact:{email:'delivered@resend.dev'},
+    snapshot:{name:'Demo service',depositKobo:100000}
+  })
+  const state=await Appointment.create({start,status:'pending_payment',contact:{email:'delivered@resend.dev'}})
+  await scheduleReminders(state)
+  expect(await Job.countDocuments({'payload.id':state.id})).toBe(0)
+  await scheduleReminders(appointment)
+  await scheduleReminders(appointment)
+  expect(await Job.countDocuments({'payload.id':appointment.id})).toBe(4)
+  const key=(type,offset)=>reminderJobKey(type,appointment.id,appointment.version,offset)
+  const email=key('reminder',24),notice=key('reminder-notice',24)
+  const due=+start-24*3_600_000
+  const send=vi.spyOn(emailProvider,'send').mockRejectedValueOnce(new Error('Temporary fixture outage'))
+    .mockResolvedValue({status:'accepted',providerId:'reminder-fixture'})
+  try {
+    expect(await runJob({reminderKey:email,reminderAt:due-1})).toBe(false)
+    expect(await runJob({reminderKey:email,reminderAt:due})).toBe(true)
+    const retry=await Job.findOne({key:email})
+    expect(retry).toMatchObject({state:'queued',attempts:1})
+    await Job.updateOne({key:notice},{$set:{state:'running',leaseId:'stopped-worker',leaseUntil:new Date(0)}})
+    const claimed=await Promise.all([1,2].map(()=>runJob({reminderKey:notice,reminderAt:due})))
+    expect(claimed.filter(Boolean)).toHaveLength(1)
+    expect(await Notice.countDocuments({appointment:appointment.id,recipient:customer.id,type:'reminder'})).toBe(1)
+    await runJob({reminderKey:email,reminderAt:+retry.nextRun})
+    expect(await Job.exists({key:email,state:'done',emailStatus:'accepted'})).toBeTruthy()
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(send.mock.calls.map(([message])=>message.idempotencyKey)).toEqual([email,email])
+    await runJob({reminderKey:key('reminder',2),reminderAt:+start-3_600_000})
+    await runJob({reminderKey:key('reminder-notice',2),reminderAt:+start+1})
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(await Notice.countDocuments({appointment:appointment.id,type:'reminder'})).toBe(1)
+  } finally {
+    send.mockRestore()
+  }
+})
+
+test('configured reminder offsets skip elapsed windows for short-lead appointments',async()=>{
+  const prior=config.reminderHours
+  config.reminderHours=[4,1]
+  try {
+    const appointment=await Appointment.create({start:new Date(Date.now()+2*3_600_000),status:'confirmed'})
+    await scheduleReminders(appointment)
+    const jobs=await Job.find({'payload.id':appointment.id}).lean()
+    expect(jobs.map((job)=>job.type).sort()).toEqual(['reminder','reminder-notice'])
+    expect(jobs.every((job)=>job.payload.offset===1 && +job.nextRun===+appointment.start-3_600_000)).toBe(true)
+  } finally {
+    config.reminderHours=prior
+  }
 })
