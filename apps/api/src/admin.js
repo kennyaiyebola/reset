@@ -10,6 +10,10 @@ import { googleRequest, googleScopes, googleToken } from './providers.js'
 export const contactSchema = z.object({name,email})
 export const targetSchema = z.object({start:z.iso.datetime({offset:true}),specialistId:objectId.optional()})
 export const bookingSchema = targetSchema.extend({serviceId:objectId,contact:contactSchema})
+const studioBookingSchema=bookingSchema.extend({
+  paymentReceived:z.enum(['deposit','full']),
+  receivedAmountKobo:z.number().int().positive()
+})
 const listSchema=z.object({page:z.coerce.number().int().min(1).max(10000).default(1),limit:z.coerce.number().int().min(1).max(100).default(25)})
 export async function list(model,query,filter={},projection=null,sort={createdAt:-1,_id:-1}) {
   const {page,limit}=parse(listSchema,query)
@@ -25,22 +29,34 @@ admin.get('/analytics',async (_req,res)=>{
   ])
   res.json({appointments,customers,failedJobs:issues})
 })
-const appointmentFilters=z.enum(['all','active','completed','cancelled','expired','no_show','payment_review']).default('all')
+const appointmentListQuery=z.object({
+  status:z.enum(['all','active','history','completed','cancelled','expired','no_show','payment_review']).default('active'),
+  from:z.iso.date().optional(),
+  to:z.iso.date().optional()
+}).refine(({from,to})=>!from || !to || from<=to,{message:'The end date must be on or after the start date.'})
 admin.get('/appointments',async (req,res)=>{
-  const status=parse(appointmentFilters,req.query.status)
+  const {status,from,to}=parse(appointmentListQuery,req.query)
   const now=new Date()
+  const expiredHold={status:'pending_payment',holdExpiresAt:{$lte:now}}
   const filters={
     all:{},
     active:{$or:[{status:'confirmed'},{status:'pending_payment',holdExpiresAt:{$gt:now}}]},
+    history:{$or:[{status:{$in:['completed','cancelled','expired','no_show','payment_review']}},expiredHold]},
     completed:{status:'completed'},
     cancelled:{status:'cancelled'},
-    expired:{$or:[{status:'expired'},{status:'pending_payment',holdExpiresAt:{$lte:now}}]},
+    expired:{$or:[{status:'expired'},expiredHold]},
     no_show:{status:'no_show'},
     payment_review:{status:'payment_review'}
   }
-  const filter=req.query.appointment?{_id:parse(objectId,req.query.appointment)}:filters[status]
+  const range={
+    ...(from?{$gte:new Date(from+'T00:00:00+01:00')}:{}),
+    ...(to?{$lt:new Date(Date.parse(to+'T00:00:00+01:00')+hours(24))}:{})
+  }
+  const filter=req.query.appointment?{_id:parse(objectId,req.query.appointment)}:{
+    ...filters[status],...(from || to?{start:range}:{})
+  }
   const result=await list(Appointment,req.query,filter,null,{start:1,_id:1})
-  const payments=await Payment.find({appointment:{$in:result.items.map((item)=>item._id)}},'appointment status reference refundReason refundId').lean()
+  const payments=await Payment.find({appointment:{$in:result.items.map((item)=>item._id)}},'appointment status provider reference refundReason refundId').lean()
   const pendingKeys=payments.filter((payment)=>payment.status==='refund_pending').map((payment)=>'refund:'+payment.reference)
   const failedRefunds=pendingKeys.length?await Job.find({key:{$in:pendingKeys},state:'failed'},'key').lean():[]
   const failedKeys=new Set(failedRefunds.map(({key})=>key))
@@ -48,7 +64,7 @@ admin.get('/appointments',async (req,res)=>{
   res.json({...result,items:result.items.map((item)=>{
     const payment=byAppointment.get(String(item._id))
     return {
-      ...appointmentView(item),paymentStatus:payment?.status,refundReason:payment?.refundReason,
+      ...appointmentView(item),paymentStatus:payment?.status,paymentProvider:payment?.provider,refundReason:payment?.refundReason,
       paymentReference:payment?.reference,refundId:payment?.refundId,
       refundNeedsAttention:failedKeys.has('refund:'+payment?.reference)
     }
@@ -60,6 +76,7 @@ admin.post('/appointments/:id/refund',async (req,res)=>{
   res.status(202).json(await mutate(req,async (session)=>{
     const appointment=await owned(req.params.id,req,session,true)
     const payment=await Payment.findOne({appointment:appointment.id}).session(session)
+    if (payment?.provider==='studio') throw problem(409,'refund_unavailable','Studio payments must be refunded outside Reset.')
     if (appointment.status!=='cancelled' || !['paid','refund_pending','refunded'].includes(payment?.status)) {
       throw problem(409,'refund_unavailable','Only paid deposits on cancelled appointments can be refunded.')
     }
@@ -77,7 +94,7 @@ admin.post('/appointments/:id/refund',async (req,res)=>{
 admin.get('/customers',async (req,res)=>res.json(await list(User,req.query,{role:'customer'},'name email verified createdAt')))
 admin.get('/audit-logs',async (req,res)=>res.json(await list(Audit,req.query)))
 admin.post('/appointments',async (req,res)=>{
-  req.body=parse(bookingSchema,req.body)
+  req.body=parse(studioBookingSchema,req.body)
   res.status(201).json(await mutate(req,(session)=>createBooking(req.body,req.user,session,true)))
 })
 for (const kind of ['cancel','reschedule']) admin.post('/appointments/:id/'+kind,async (req,res)=>{
@@ -103,7 +120,7 @@ admin.patch('/appointments/:id',async (req,res)=>{
 })
 const catalogue = [
   ['categories',Category,z.object({name,active:z.boolean().optional()})],
-  ['services',Service,z.object({name,description:z.string().trim().min(5).max(1000),category:objectId,priceKobo:z.number().int().min(4).max(100000000),durationMinutes:z.number().int().min(15).max(660).multipleOf(15),active:z.boolean().optional()})],
+  ['services',Service,z.object({name,description:z.string().trim().min(5).max(1000),category:objectId.nullish(),priceKobo:z.number().int().min(4).max(100000000),durationMinutes:z.number().int().min(15).max(660).multipleOf(15),active:z.boolean().optional()})],
   ['specialists',Specialist,z.object({name,bio:z.string().trim().min(5).max(1000),services:z.array(objectId).max(100),active:z.boolean().optional()})]
 ]
 for (const [route,model,schema] of catalogue) {
@@ -136,12 +153,14 @@ for (const [route,model,schema] of catalogue) {
       if (route==='services' && (data.category || data.active===true)) {
         const previous=id?await Service.findById(id).session(session):null
         if (id && !previous) throw problem(404,'not_found','Service not found.')
-        const categoryId=data.category ?? previous?.category
+        const categoryId=data.category===undefined?previous?.category:data.category
         const active=data.active ?? previous?.active ?? true
-        // Serialize service changes with category archival and deletion.
-        const category=await Category.findOneAndUpdate({_id:categoryId},{$inc:{__v:1}},{session})
-        if (!category) throw problem(400,'invalid_category','Choose an existing category.')
-        if (active && !category.active) throw problem(409,'category_archived','Restore the category or choose an active category first.')
+        if (categoryId) {
+          // Serialize service changes with category archival and deletion.
+          const category=await Category.findOneAndUpdate({_id:categoryId},{$inc:{__v:1}},{session})
+          if (!category) throw problem(400,'invalid_category','Choose an existing category.')
+          if (active && !category.active) throw problem(409,'category_archived','Restore the category, choose an active category or remove the category.')
+        }
       }
       if (data.services) {
         // Serialize specialist assignments with permanent service deletion.

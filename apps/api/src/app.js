@@ -59,11 +59,13 @@ api.get('/categories',async (_req,res)=>res.json(await Category.find({active:tru
 api.get('/services',async (req,res)=>{
   const category=parse(z.string().max(120).optional(),req.query.category)
   const groups=await Category.find({active:true,...(category?{slug:category}:{})}).lean()
-  res.json(await Service.find({active:true,category:{$in:groups.map((item)=>item._id)}}).sort({createdAt:1,_id:1}).lean())
+  const categoryIds=groups.map((item)=>item._id)
+  if (!category) categoryIds.push(null)
+  res.json(await Service.find({active:true,category:{$in:categoryIds}}).sort({createdAt:1,_id:1}).lean())
 })
 api.get('/services/:slug',async (req,res)=>{
   const service=await Service.findOne({slug:req.params.slug,active:true}).lean()
-  if (!service || !await Category.exists({_id:service.category,active:true})) throw problem(404,'not_found','Service not found.')
+  if (!service || (service.category && !await Category.exists({_id:service.category,active:true}))) throw problem(404,'not_found','Service not found.')
   res.json(service)
 })
 api.get('/specialists',async (_req,res)=>res.json(await Specialist.find({active:true}).sort({createdAt:1}).lean()))
@@ -112,6 +114,6 @@ app.use((_req,_res,next)=>next(problem(404,'not_found','Endpoint not found.')))
 app.use((error,req,res,_next)=>{
   const status=error.code===11000?409:error.status||500
   const code=error.code===11000?'duplicate':typeof error.code==='string' && status<500?error.code:status>=500?'server_error':'invalid_request'
-  if (status>=500) console.error(JSON.stringify({requestId:req.id,name:error.name,status}))
+  if (status>=500) console.error(JSON.stringify({requestId:req.id,name:error.name,status,databaseCode:Number.isInteger(error.code)?error.code:undefined}))
   res.status(status).json({error:{code,message:status>=500?(status===502?'A provider is temporarily unavailable.':'Something went wrong.'):error.code===11000?'This record already exists.':status===400&&error.type?'Invalid JSON request.':error.message,requestId:req.id}})
 })

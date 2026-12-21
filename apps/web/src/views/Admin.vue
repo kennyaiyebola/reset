@@ -4,27 +4,44 @@ import AppButton from '../components/AppButton.vue'
 defineOptions({name:'AdminPage'})
 import { computed,onMounted,onUnmounted,ref,watch } from 'vue'
 import { useRoute,useRouter } from 'vue-router'
+import { depositRate,money } from '@reset/contracts'
 import { formatTime,lagosDate,readFragment,request,session } from '../api.js'
 import { clean,groups } from '../admin-fields.js'
 import AppointmentCard from '../components/AppointmentCard.vue'
 import AppModal from '../components/AppModal.vue'
+import AppCheckbox from '../components/AppCheckbox.vue'
+import AppCalendar from '../components/AppCalendar.vue'
+import ProfileMenu from '../components/ProfileMenu.vue'
 const route=useRoute(),router=useRouter(),store=session()
 const sections={'':'Overview',appointments:'Appointments',customers:'Customers',specialists:'Specialists',categories:'Categories',services:'Services',schedules:'Schedules',integrations:'Integrations',settings:'Settings','audit-logs':'Audit log'}
-const appointmentFilters={all:'All appointments',active:'Active',completed:'Completed',cancelled:'Cancelled',expired:'Expired holds',no_show:'No-shows',payment_review:'Late payments & reviews'}
-const appointmentFilter=computed(()=>Object.hasOwn(appointmentFilters,route.query.status)?route.query.status:'all')
+const appointmentFilters={active:'Active appointments',history:'Appointment history',all:'All appointments',completed:'Completed',cancelled:'Cancelled',expired:'Expired holds',no_show:'No-shows',payment_review:'Late payments & reviews'}
+const appointmentFilter=computed(()=>Object.hasOwn(appointmentFilters,route.query.status)?route.query.status:'active')
+function dateFilter(key) {
+  const value=route.query[key]
+  if (typeof value!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return ''
+  const time=Date.parse(value)
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0,10)===value?value:''
+}
+const appointmentFrom=computed(()=>dateFilter('from'))
+const appointmentTo=computed(()=>dateFilter('to'))
+function filterAppointments(changes) {
+  return router.push({path:'/admin/appointments',query:{...route.query,...changes}})
+}
 const section=computed(()=>route.params.section||'')
 const fields=computed(()=>Object.hasOwn(groups,section.value)?groups[section.value]:[])
 const data=ref(null),integrations=ref(null),error=ref(''),notice=ref(''),busy=ref(false),page=ref(1)
 const editId=ref(null),form=ref({}),categories=ref([]),services=ref([]),people=ref([]),rules=ref(null)
 const calendar=ref(''),calendars=ref([]),scheduleSpec=ref(''),weekly=ref([]),exceptions=ref([])
-const create=ref(false),booking=ref({serviceId:'',date:lagosDate(),choice:'',name:'',email:''}),times=ref([])
+const create=ref(false),bookingDialog=ref(null),booking=ref({}),times=ref([])
+const bookingPrice=computed(()=>services.value.find((service)=>service._id===booking.value.serviceId)?.priceKobo)
+const bookingDeposit=computed(()=>Math.round(bookingPrice.value*depositRate/100))
 const writable=computed(()=>integrations.value?.writable)
 const savedCalendarName=computed(()=>{
   const id=integrations.value?.calendarId
   return calendars.value.find((entry)=>entry.id===id)?.summary || id || ''
 })
 const scheduleDialog=ref(null),discardDialog=ref(null),discardTarget=ref('')
-let scheduleBaseline='',catalogueBaseline=''
+let scheduleBaseline='',editorBaseline='',bookingBaseline=''
 const scheduleDraft=()=>JSON.stringify({weekly:weekly.value,exceptions:exceptions.value})
 function keepEditing() {
   discardDialog.value?.close()
@@ -34,12 +51,14 @@ function discardChanges() {
   const target=discardTarget.value
   keepEditing()
   if (target==='schedule') closeSchedule(true)
-  else closeServiceEditor(true)
+  else if (target==='booking') closeBooking(true)
+  else closeEditor(true)
 }
-const serviceDialog=ref(null),deleteDialog=ref(null),deleteTarget=ref(null)
+const editorDialog=ref(null),deleteDialog=ref(null),deleteTarget=ref(null)
 const catalogueActions=computed(()=>['services','categories'].includes(section.value))
-const recordType=computed(()=>section.value==='categories'?'category':'service')
-const serviceModal=computed(()=>catalogueActions.value && Boolean(editId.value))
+const recordType=computed(()=>({categories:'category',specialists:'specialist'}[section.value] ?? 'service'))
+const editorUsesModal=computed(()=>catalogueActions.value || section.value==='specialists')
+const editorModal=computed(()=>Boolean(editId.value) && editorUsesModal.value)
 function closeSchedule(force=false) {
   if (busy.value) return
   if (force!==true && scheduleDraft()!==scheduleBaseline) {
@@ -55,13 +74,13 @@ function closeDeleteDialog() {
   deleteTarget.value=null
   error.value=''
 }
-function closeServiceEditor(force=false) {
+function closeEditor(force=false) {
   if (busy.value) return
-  if (force!==true && JSON.stringify(form.value)!==catalogueBaseline) {
-    discardTarget.value='catalogue'
+  if (force!==true && JSON.stringify(form.value)!==editorBaseline) {
+    discardTarget.value='editor'
     return
   }
-  serviceDialog.value?.close()
+  editorDialog.value?.close()
   editId.value=null
   error.value=''
 }
@@ -72,7 +91,7 @@ function edit(item={}) {
   editId.value=item._id||'new'
   const values=section.value==='services'?{...item,priceNaira:(item.priceKobo??0)/100}:item
   form.value=clean(fields.value,values)
-  catalogueBaseline=JSON.stringify(form.value)
+  editorBaseline=JSON.stringify(form.value)
 }
 function editSchedule(id) {
   scheduleSpec.value=id
@@ -85,7 +104,11 @@ function listQuery(active) {
   const query=new URLSearchParams({page:page.value})
   if (active==='appointments') {
     if (route.query.appointment) query.set('appointment',route.query.appointment)
-    else query.set('status',appointmentFilter.value)
+    else {
+      query.set('status',appointmentFilter.value)
+      if (appointmentFrom.value) query.set('from',appointmentFrom.value)
+      if (appointmentTo.value) query.set('to',appointmentTo.value)
+    }
   }
   return query
 }
@@ -134,7 +157,7 @@ async function fetchData() {
   } catch(failure) {if(marker===sequence) error.value=failure.message}
   finally {if(marker===sequence) busy.value=false}
 }
-watch([section,()=>route.query.appointment,appointmentFilter],()=>{if(page.value===1) fetchData();else page.value=1})
+watch([section,()=>route.query.appointment,appointmentFilter,appointmentFrom,appointmentTo],()=>{if(page.value===1) fetchData();else page.value=1})
 watch(page,fetchData)
 watch(()=>store.user?.id,()=>{if (!route.query.code) fetchData()},{immediate:true})
 async function action(task,{reload=true,success='Saved.'}={}) {
@@ -151,7 +174,7 @@ function save() {
   const isSettings=active==='settings'
   const isNew=editId.value==='new'&&!isSettings
   const {priceNaira,...values}=form.value
-  const body=active==='services'?{...values,priceKobo:Math.round(priceNaira*100)}:form.value
+  const body=active==='services'?{...values,category:values.category || null,priceKobo:Math.round(priceNaira*100)}:form.value
   return action(()=>request('/admin/'+active+(isNew||isSettings?'':'/'+editId.value),{method:isNew?'POST':'PATCH',body}))
 }
 function confirmCatalogueActionFor(item,kind) {
@@ -171,22 +194,44 @@ function restore(item) {
 }
 function archive(item) {return action(()=>request('/admin/'+section.value+'/'+item._id,{method:'DELETE'}))}
 function saveSchedule() {return action(()=>request('/admin/schedules/'+scheduleSpec.value,{method:'PUT',body:{weekly:weekly.value,exceptions:exceptions.value}}))}
+function openBooking() {
+  booking.value={serviceId:'',date:lagosDate(),choice:'',name:'',email:'',paymentReceived:''}
+  bookingBaseline=JSON.stringify(booking.value)
+  error.value=''
+  create.value=true
+}
+function closeBooking(force=false) {
+  if (busy.value) return
+  if (force!==true && JSON.stringify(booking.value)!==bookingBaseline) {
+    discardTarget.value='booking'
+    return
+  }
+  bookingDialog.value?.close()
+  create.value=false
+  error.value=''
+}
 async function loadTimes() {
   const serial=++timeSequence
   times.value=[];booking.value.choice=''
   const {serviceId,date}=booking.value
   if(!create.value || !serviceId || !date) return
+  error.value=''
   try {
     const result=await request('/availability?'+new URLSearchParams({serviceId,date,studio:'true'}))
     if(serial===timeSequence) times.value=result
   } catch(failure) {if(serial===timeSequence) error.value=failure.message}
 }
 watch([()=>booking.value.serviceId,()=>booking.value.date,create],loadTimes)
+watch(()=>booking.value.serviceId,()=>{booking.value.paymentReceived=''})
 function addBooking() {
-  const {serviceId,name,email,choice}=booking.value
+  if (busy.value) return
+  const {serviceId,name,email,choice,paymentReceived}=booking.value
   const time=times.value.find((item)=>item.start+'|'+item.specialistId===choice)
-  if (!time) return
-  return action(()=>request('/admin/appointments',{method:'POST',body:{serviceId,start:time.start,specialistId:time.specialistId,contact:{name,email}}}))
+  if (!time || !paymentReceived) return
+  const receivedAmountKobo=paymentReceived==='full'?bookingPrice.value:bookingDeposit.value
+  return action(()=>request('/admin/appointments',{method:'POST',body:{
+    serviceId,start:time.start,specialistId:time.specialistId,contact:{name,email},paymentReceived,receivedAmountKobo
+  }}),{success:'Booking confirmed and payment recorded.'})
 }
 function update() { return fetchData() }
 function google(actionName) {
@@ -249,27 +294,65 @@ onMounted(async()=>{
     <p v-if="!store.user"><RouterLink class="text-link" to="/login">Sign in</RouterLink> with an administrator account.</p>
     <p v-else-if="store.user.role!=='admin'">Administrator access required.</p>
     <template v-else>
-      <div class="section-head"><p>{{integrations && !writable?'Read-only demo workspace':'Studio operations'}}</p><button class="text-link" @click="action(async()=>{await request('/auth/logout',{method:'POST',publicOnly:true});store.set(null);await router.push('/login')},{reload:false})">Sign out</button></div>
+      <div class="section-head">
+        <p>{{integrations && !writable?'Read-only demo workspace':'Studio operations'}}</p>
+        <ProfileMenu />
+      </div>
       <nav class="chips" aria-label="Admin sections"><RouterLink v-for="(label,key) in sections" :key="key" :to="'/admin'+(key?'/'+key:'')" :aria-current="section===key?'page':undefined">{{label}}</RouterLink></nav>
       <h2>{{Object.hasOwn(sections,section)?sections[section]:'Section not found'}}</h2>
-      <nav v-if="section==='appointments' && !route.query.appointment" class="chips" aria-label="Appointment status">
-        <RouterLink v-for="(label,status) in appointmentFilters" :key="status" v-slot="{href,navigate}" :to="{path:'/admin/appointments',query:status==='all'?{}:{status}}" custom>
-          <a :href="href" :aria-current="appointmentFilter===status?'page':undefined" @click="navigate">{{label}}</a>
-        </RouterLink>
-      </nav>
-      <p v-if="busy" role="status">Working…</p><p v-if="error" class="error" role="alert">{{error}}</p><p v-if="notice" class="notice" role="status">{{notice}}</p>
+      <template v-if="section==='appointments' && !route.query.appointment">
+        <div class="appointment-filters" role="group" aria-label="Appointment filters">
+          <label>Appointment view
+            <select :value="appointmentFilter" @change="filterAppointments({status:$event.target.value==='active'?undefined:$event.target.value})">
+              <option v-for="(label,status) in appointmentFilters" :key="status" :value="status">{{label}}</option>
+            </select>
+          </label>
+          <AppCalendar label="From date" :model-value="appointmentFrom" :max="appointmentTo || undefined" @update:model-value="filterAppointments({from:$event || undefined})" />
+          <AppCalendar label="To date" :model-value="appointmentTo" :min="appointmentFrom || undefined" @update:model-value="filterAppointments({to:$event || undefined})" />
+          <AppButton v-if="appointmentFrom || appointmentTo" variant="text" @click="filterAppointments({from:undefined,to:undefined})">Clear dates</AppButton>
+        </div>
+        <p v-if="appointmentFilter==='all'" class="text-sm">Includes active bookings and the full appointment history, from completed visits to cancellations, expired holds and payment issues.</p>
+      </template>
+      <p v-if="busy && !create" role="status">Working…</p><p v-if="error && !create" class="error" role="alert">{{error}}</p><p v-if="notice" class="notice" role="status">{{notice}}</p>
       <template v-if="data">
         <template v-if="!section"><div class="people-grid"><article><h3>Customers</h3><p>{{data.customers}}</p></article><article><h3>Failed jobs</h3><p>{{data.failedJobs}}</p></article><article v-for="entry in data.appointments" :key="entry._id"><h3>{{entry._id.replaceAll('_',' ')}}</h3><p>{{entry.count}}</p></article></div></template>
         <template v-else-if="section==='appointments'">
-          <RouterLink v-if="route.query.appointment" class="text-link" to="/admin/appointments">View all appointments</RouterLink>
-          <AppButton small v-if="writable" @click="create=!create">{{create?'Close booking form':'Create booking'}}</AppButton>
-          <AppForm v-if="create" class="panel compact" @submit.prevent="addBooking">
-            <label>Service<select v-model="booking.serviceId" required><option value="">Choose service</option><option v-for="item in services.filter((item)=>item.active)" :key="item._id" :value="item._id">{{item.name}}</option></select></label>
-            <label>Date<input v-model="booking.date" type="date" :min="lagosDate()" required></label>
-            <label>Time (WAT)<select v-model="booking.choice" required><option value="">Choose time</option><option v-for="item in times" :key="item.start+item.specialistId" :value="item.start+'|'+item.specialistId">{{formatTime.format(new Date(item.start))}} · {{item.specialistName}}</option></select></label>
-            <label>Name<input v-model.trim="booking.name" required minlength="2"></label><label>Email<input v-model.trim="booking.email" type="email" required></label>
-            <AppButton small :disabled="busy" type="submit">Create confirmed booking</AppButton>
-          </AppForm>
+          <RouterLink v-if="route.query.appointment" class="text-link" to="/admin/appointments">Back to appointments</RouterLink>
+          <AppButton small v-if="writable" aria-haspopup="dialog" :disabled="busy" @click="openBooking">Create booking</AppButton>
+          <AppModal v-if="create" ref="bookingDialog" title="Create booking" @request-close="closeBooking">
+            <AppForm class="panel" @submit.prevent="addBooking">
+              <label>Service<select v-model="booking.serviceId" required :disabled="busy" :aria-describedby="!booking.serviceId?'booking-time-hint':undefined"><option value="">Choose service</option><option v-for="item in services.filter((item)=>item.active)" :key="item._id" :value="item._id">{{item.name}}</option></select></label>
+              <AppCalendar v-model="booking.date" label="Date" :min="lagosDate()" required :disabled="busy" />
+              <div class="grid gap-1">
+                <label>Time (WAT)
+                  <select v-model="booking.choice" required :disabled="busy || !booking.serviceId" :aria-describedby="!booking.serviceId?'booking-time-hint':undefined">
+                    <option value="">Choose time</option>
+                    <option v-for="item in times" :key="item.start+item.specialistId" :value="item.start+'|'+item.specialistId">{{formatTime.format(new Date(item.start))}} · {{item.specialistName}}</option>
+                  </select>
+                </label>
+                <p v-if="!booking.serviceId" id="booking-time-hint" class="text-sm text-walnut">Select a service to see available times.</p>
+              </div>
+              <label>Name<input v-model.trim="booking.name" required minlength="2" :disabled="busy"></label>
+              <label>Email<input v-model.trim="booking.email" type="email" required :disabled="busy"></label>
+              <div class="grid gap-1">
+                <label>Payment received
+                  <select v-model="booking.paymentReceived" required :disabled="busy || !bookingPrice" aria-describedby="studio-payment-note">
+                    <option value="">Choose payment received</option>
+                    <template v-if="bookingPrice">
+                      <option value="deposit">{{depositRate}}% deposit received · {{money(bookingDeposit)}}</option>
+                      <option value="full">Full payment received · {{money(bookingPrice)}}</option>
+                    </template>
+                  </select>
+                </label>
+                <p id="studio-payment-note" class="text-sm text-walnut">Only confirm once you’ve received the payment outside Reset.</p>
+              </div>
+              <p v-if="error" class="error" role="alert">{{error}}</p>
+              <div class="actions modal-actions">
+                <AppButton variant="text" :disabled="busy" @click="closeBooking">Cancel</AppButton>
+                <AppButton small :disabled="busy" type="submit">{{busy?'Confirming…':'Record payment and confirm'}}</AppButton>
+              </div>
+            </AppForm>
+          </AppModal>
           <p v-if="!data.items.length">No appointments{{appointmentFilter==='all'?'':' in this view'}}.</p>
           <AppointmentCard v-for="item in data.items" :key="item._id" :item="item" :rules="rules" admin :can-write="writable" @updated="update"/>
         </template>
@@ -282,7 +365,7 @@ onMounted(async()=>{
             <fieldset v-for="(rows,label) in {Weekly:weekly,Exceptions:exceptions}" :key="label"><legend>{{label}}</legend>
               <div v-for="(row,index) in rows" :key="index" class="schedule-row">
                 <label v-if="label==='Weekly'">Day<select v-model.number="row.day" :disabled="!writable"><option v-for="(day,i) in days" :key="day" :value="i">{{day}}</option></select></label>
-                <label v-else>Date<input v-model="row.date" type="date" required :disabled="!writable"></label>
+                <AppCalendar v-else v-model="row.date" label="Date" required :disabled="!writable || busy" />
                 <div v-for="kind in ['hours','breaks']" :key="kind"><strong>{{kind==='hours'?'Working hours':'Breaks'}}</strong>
                   <div v-for="(interval,i) in row[kind]" :key="i" class="actions"><label>Start<input v-model="interval.start" type="time" step="900" required :disabled="!writable"></label><label>End<input v-model="interval.end" type="time" step="900" required :disabled="!writable"></label><button v-if="writable" type="button" class="text-link" @click="row[kind].splice(i,1)">Remove interval</button></div>
                   <button v-if="writable" type="button" class="text-link" @click="row[kind].push({start:'09:00',end:'17:00'})">Add {{kind==='hours'?'hours':'break'}}</button>
@@ -308,32 +391,34 @@ onMounted(async()=>{
           <h3>Failed jobs</h3><p v-if="!data.failedJobs.length">No failed jobs.</p><ul class="admin-list"><li v-for="job in data.failedJobs" :key="job._id"><span>{{job.type}}</span><span>{{job.attempts}} attempts</span></li></ul>
         </template>
         <template v-else-if="fields.length">
-          <AppButton small v-if="writable && section!=='settings'" :aria-haspopup="catalogueActions?'dialog':undefined" @click="edit()">Add {{section==='categories'?'category':section.slice(0,-1)}}</AppButton>
+          <AppButton small v-if="writable && section!=='settings'" :aria-haspopup="editorUsesModal?'dialog':undefined" @click="edit()">Add {{section==='categories'?'category':section.slice(0,-1)}}</AppButton>
           <ul v-if="section!=='settings'" class="admin-list">
             <li v-for="item in data.items" :key="item._id">
               <span>{{item.name}} · {{item.active?'Active':'Archived'}}<small v-if="section==='categories'" class="block">{{item.activeServices}} active · {{item.archivedServices}} archived services</small></span>
               <div v-if="writable" class="actions">
-                <button class="text-link" type="button" :aria-haspopup="catalogueActions?'dialog':undefined" @click="edit(item)">Edit</button>
+                <button class="text-link" type="button" :aria-haspopup="editorUsesModal?'dialog':undefined" @click="edit(item)">Edit</button>
                 <button v-if="item.active" class="text-link" type="button" @click="section==='categories'?confirmCatalogueActionFor(item,'archive'):archive(item)">Archive</button>
                 <button v-if="catalogueActions && !item.active" class="text-link" type="button" :disabled="busy" @click="restore(item)">Restore</button>
                 <button v-if="catalogueActions" class="text-link" type="button" aria-haspopup="dialog" :disabled="busy" @click="confirmCatalogueActionFor(item,'delete')">Delete</button>
               </div>
             </li>
           </ul>
-          <component :is="serviceModal?AppModal:'div'" v-if="editId" ref="serviceDialog" :title="serviceModal?(editId==='new'?'Add ':'Edit ')+recordType:undefined" @request-close="closeServiceEditor">
-          <AppForm class="panel compact" @submit.prevent="save">
-            <label v-for="field in fields" :key="field.key" :class="{check:field.type==='checkbox'}">{{field.label}}
+          <component :is="editorModal?AppModal:'div'" v-if="editId" ref="editorDialog" :title="editorModal?(editId==='new'?'Add ':'Edit ')+recordType:undefined" @request-close="closeEditor">
+          <AppForm class="panel compact" :class="{ 'mx-auto': section === 'settings' }" @submit.prevent="save">
+            <template v-for="field in fields" :key="field.key">
+            <AppCheckbox v-if="field.type==='checkbox'" v-model="form[field.key]">{{field.label}}</AppCheckbox>
+            <label v-else>{{field.label}}
               <textarea v-if="field.type==='textarea'" v-model="form[field.key]" required :disabled="!writable"/>
-              <select v-else-if="field.type==='category'" v-model="form[field.key]" required><option value="">Choose category</option><option v-for="entry in categories" :key="entry._id" :value="entry._id">{{entry.name}}</option></select>
+              <select v-else-if="field.type==='category'" v-model="form[field.key]"><option value="">No category</option><option v-for="entry in categories" :key="entry._id" :value="entry._id">{{entry.name}}</option></select>
               <select v-else-if="field.type==='services'" v-model="form[field.key]" multiple><option v-for="entry in services" :key="entry._id" :value="entry._id">{{entry.name}}</option></select>
-              <input v-else-if="field.type==='checkbox'" v-model="form[field.key]" type="checkbox">
               <input v-else-if="field.type==='number'" v-model.number="form[field.key]" type="number" :min="field.min ?? 0" :max="field.max" :step="field.step ?? 1" required :disabled="!writable">
               <input v-else v-model.trim="form[field.key]" required :disabled="!writable">
             </label>
-            <p v-if="serviceModal && error" class="error" role="alert">{{error}}</p>
-            <div v-if="writable" class="actions" :class="{'modal-actions':serviceModal}">
-              <button v-if="serviceModal" type="button" class="text-link" :disabled="busy" @click="closeServiceEditor">Cancel</button>
-              <AppButton small :disabled="busy" type="submit">{{serviceModal && editId==='new'?'Create '+recordType:'Save changes'}}</AppButton>
+            </template>
+            <p v-if="editorModal && error" class="error" role="alert">{{error}}</p>
+            <div v-if="writable" class="actions" :class="{'modal-actions':editorModal}">
+              <button v-if="editorModal" type="button" class="text-link" :disabled="busy" @click="closeEditor">Cancel</button>
+              <AppButton small :disabled="busy" type="submit">{{editorModal && editId==='new'?'Create '+recordType:'Save changes'}}</AppButton>
             </div>
           </AppForm>
           </component>

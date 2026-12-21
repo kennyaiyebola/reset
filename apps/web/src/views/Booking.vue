@@ -1,6 +1,7 @@
 <script setup>
 import AppForm from '../components/AppForm.vue'
 import AppButton from '../components/AppButton.vue'
+import AppCalendar from '../components/AppCalendar.vue'
 defineOptions({name:'BookingPage'})
 import { computed,onBeforeUnmount,onMounted,onUnmounted,ref,watch } from 'vue'
 import { useRoute,useRouter } from 'vue-router'
@@ -303,7 +304,7 @@ onUnmounted(()=>{
           <h2 ref="stepHeading" tabindex="-1">Choose your appointment</h2>
           <label>Service<select v-model="serviceId" required><option disabled value="">Select a service</option><option v-for="item in services" :key="item._id" :value="item._id">{{item.name}} · {{item.durationMinutes}} min</option></select></label>
           <label>Specialist<select v-model="specialistId" :disabled="!serviceId"><option value="">Any specialist</option><option v-for="person in eligible" :key="person._id" :value="person._id">{{person.name}}</option></select></label>
-          <label>Date<input v-model="date" type="date" :min="lagosDate()" :max="latest" required></label>
+          <AppCalendar v-model="date" label="Date" :min="lagosDate()" :max="latest" required />
           <fieldset v-if="serviceId && date"><legend>Available times (WAT)</legend>
             <p v-if="looking" role="status">Finding times…</p>
             <p v-else-if="slotError" role="alert">{{slotError}} <button class="text-link" type="button" @click="loadTimes(true)">Retry</button></p>

@@ -2,7 +2,7 @@
 import PasswordField from '../components/PasswordField.vue'
 import AppForm from '../components/AppForm.vue'
 import AppButton from '../components/AppButton.vue'
-import AppModal from '../components/AppModal.vue'
+import ProfileMenu from '../components/ProfileMenu.vue'
 defineOptions({name:'AccountPage'})
 import { computed,onMounted,ref,watch } from 'vue'
 import { useRoute,useRouter } from 'vue-router'
@@ -16,7 +16,6 @@ const emailFromRegistration=window.history.state?.registeredEmail
 const registeredEmail=type==='Sign in' && typeof emailFromRegistration==='string'?emailFromRegistration:''
 const fields=ref({name:'',email:registeredEmail,password:''}), busy=ref(false), error=ref('')
 const message=ref(registeredEmail?'Account created. Sign in with your new password.':'')
-const profileOpen=ref(false)
 const list=ref([]), single=ref(null), rules=ref(null), page=ref(1), total=ref(0)
 const fragment=['Verify email','Reset password','Manage appointment'].includes(type)?readFragment():''
 const guestKey=type==='Manage appointment'?'reset-guest:'+route.params.id:null
@@ -92,20 +91,11 @@ async function submit() {
     }
   })
 }
-function profile() {
-  return run(async()=>{store.set({user:await request('/me',{method:'PATCH',body:{name:fields.value.name}}),accessToken:store.token});message.value='Profile saved.'})
-}
-function signout() {
-  return run(async()=>{await request('/auth/logout',{method:'POST',publicOnly:true});store.set(null);await router.push('/login')})
-}
-function verification() {
-  return run(async()=>{await request('/auth/resend-verification',{method:'POST'});message.value='Verification link requested.'})
-}
 function attach() {
   return run(async()=>{single.value=await request('/appointments/'+route.params.id+'/attach',{method:'POST',body:{},guest:token});await router.push('/account')})
 }
 function update(item) { list.value=list.value.map((entry)=>entry._id===item._id?item:entry) }
-watch(()=>store.user?.id,(id)=>{if (id && type==='Your account') {fields.value.name=store.user.name;fetchList()}},{immediate:true})
+watch(()=>store.user?.id,(id)=>{if (id && type==='Your account') fetchList()},{immediate:true})
 watch(page,fetchList)
 watch(()=>route.query.appointment,()=>{if(type==='Your account'){if(page.value===1) fetchList();else page.value=1}})
 onMounted(()=>{if(type==='Manage appointment') manage()})
@@ -117,14 +107,12 @@ onMounted(()=>{if(type==='Manage appointment') manage()})
       <h1>{{type}}</h1>
       <div v-if="store.user" class="actions">
         <AppButton to="/booking">Book a visit</AppButton>
-        <button type="button" class="account-profile-button" aria-label="Open profile" aria-haspopup="dialog" @click="profileOpen=true">
-          <span class="account-profile-icon" aria-hidden="true"></span>
-        </button>
+        <ProfileMenu />
       </div>
     </header>
     <h1 v-else>{{type}}</h1>
-    <p v-if="error && !profileOpen" class="error" role="alert">{{error}}</p>
-    <p v-if="message && !profileOpen" class="notice" role="status">{{message}}</p>
+    <p v-if="error" class="error" role="alert">{{error}}</p>
+    <p v-if="message" class="notice" role="status">{{message}}</p>
     <template v-if="type==='Your account'">
       <template v-if="store.user">
         <div class="account-visits">
@@ -146,23 +134,6 @@ onMounted(()=>{if(type==='Manage appointment') manage()})
               <button type="button" class="text-link" :disabled="busy || page*25>=total" @click="page++">Next</button>
             </div>
         </div>
-        <AppModal v-if="profileOpen" title="Profile" @request-close="!busy && (profileOpen=false)">
-          <div class="account-email">
-            <p>{{store.user.email}}</p>
-            <p>{{store.user.verified?'Email verified':'Email verification needed'}}</p>
-            <button v-if="!store.user.verified" type="button" class="text-link" :disabled="busy" @click="verification">Resend verification link</button>
-          </div>
-          <AppForm id="account-profile-form" class="account-profile-form" @submit.prevent="profile">
-            <label>Name<input v-model.trim="fields.name" required minlength="2" maxlength="100" autocomplete="name"></label>
-          </AppForm>
-          <p v-if="error" class="error" role="alert">{{error}}</p>
-          <p v-if="message" class="notice" role="status">{{message}}</p>
-          <button type="button" class="text-link" :disabled="busy" @click="signout">Sign out</button>
-          <template #actions>
-            <AppButton variant="text" :disabled="busy" @click="profileOpen=false">Close</AppButton>
-            <AppButton small type="submit" form="account-profile-form" :disabled="busy">Save profile</AppButton>
-          </template>
-        </AppModal>
       </template>
       <p v-else><RouterLink class="text-link" to="/login">Sign in</RouterLink> to view your account.</p>
     </template>

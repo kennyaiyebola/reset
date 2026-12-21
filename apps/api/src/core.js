@@ -36,7 +36,9 @@ export async function transaction(run) {
       }
     } catch (error) {
       if (session.inTransaction()) await session.abortTransaction()
-      if (attempt===4 || (error.code!==11000 && !error.hasErrorLabel?.('TransientTransactionError'))) throw error
+      // Bulk inserts can return WriteConflict without the transient transaction label.
+      const retryable=[112,11000].includes(error.code) || error.hasErrorLabel?.('TransientTransactionError')
+      if (attempt===4 || !retryable) throw error
       await new Promise((resolve)=>setTimeout(resolve,10*(attempt+1)))
     } finally {
       await session.endSession()

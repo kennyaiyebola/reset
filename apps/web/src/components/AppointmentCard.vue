@@ -1,6 +1,7 @@
 <script setup>
 import AppForm from './AppForm.vue'
 import AppButton from './AppButton.vue'
+import AppCalendar from './AppCalendar.vue'
 import { computed,ref,watch } from 'vue'
 import { money } from '@reset/contracts'
 import AppModal from './AppModal.vue'
@@ -16,7 +17,8 @@ const heading=computed(()=>{
   return labels[status] || status
 })
 const canCancel=computed(()=>canChange.value && !props.item.balancePaidAt)
-const canRefund=computed(()=>props.admin && props.canWrite && props.item.status==='cancelled' && props.item.paymentStatus==='paid')
+const studioPayment=computed(()=>props.item.paymentProvider==='studio')
+const canRefund=computed(()=>props.admin && props.canWrite && props.item.status==='cancelled' && props.item.paymentStatus==='paid' && !studioPayment.value)
 function closeConfirmation() {
   if (busy.value) return
   error.value=''
@@ -76,7 +78,8 @@ async function change(kind) {
       <p v-if="item.contact?.email">{{item.contact.email}}</p>
       <p>Calendar {{item.calendarStatus || 'pending'}}</p>
     </div>
-    <p>{{money(item.snapshot.priceKobo)}} total · {{money(item.snapshot.depositKobo)}} deposit<span v-if="item.balancePaidAt"> · Studio balance recorded</span></p>
+    <p>{{money(item.snapshot.priceKobo)}} total · {{money(item.snapshot.depositKobo)}} deposit<span v-if="item.balancePaidAt && !studioPayment"> · Studio balance recorded</span></p>
+    <p v-if="studioPayment">{{item.balancePaidAt?'Paid in full · Recorded by staff':'Deposit received · '+money(item.snapshot.priceKobo-item.snapshot.depositKobo)+' due'}}</p>
     <div v-if="canChange" class="actions">
       <button class="text-link" :disabled="busy" @click="mode=mode==='reschedule'?'':'reschedule'">Reschedule</button>
       <button v-if="canCancel" type="button" class="text-link" :disabled="busy" aria-haspopup="dialog" @click="error='';mode='cancel'">Cancel appointment</button>
@@ -86,7 +89,8 @@ async function change(kind) {
       <button v-if="!item.balancePaidAt" class="text-link" :disabled="busy" @click="change('balance')">Record balance paid</button>
       <template v-if="item.status==='confirmed' && new Date(item.start)<=new Date()"><button class="text-link" :disabled="busy" @click="change('completed')">Mark completed</button><button class="text-link" :disabled="busy" @click="change('no_show')">Mark no show</button></template>
     </div>
-    <p v-if="item.paymentStatus">{{item.refundNeedsAttention?'Deposit refund needs attention':'Deposit '+item.paymentStatus.replaceAll('_',' ')}}</p>
+    <p v-if="item.paymentStatus && !studioPayment">{{item.refundNeedsAttention?'Deposit refund needs attention':'Deposit '+item.paymentStatus.replaceAll('_',' ')}}</p>
+    <p v-else-if="admin && !item.paymentStatus && !item.balancePaidAt && ['confirmed','completed'].includes(item.status)">No payment recorded.</p>
     <p v-if="admin && refundReasons[item.refundReason]">{{refundReasons[item.refundReason]}}</p>
     <details v-if="admin && item.paymentReference && ['refund_pending','refunded'].includes(item.paymentStatus)">
       <summary>Payment and refund references</summary>
@@ -112,7 +116,7 @@ async function change(kind) {
       </template>
     </AppModal>
     <AppForm v-if="canChange && mode==='reschedule'" @submit.prevent="change('reschedule')">
-      <label>New date<input v-model="date" type="date" :min="lagosDate()" required></label>
+      <AppCalendar v-model="date" label="New date" :min="lagosDate()" required :disabled="busy" />
       <label>New time (WAT)<select v-model="selected" required><option value="">{{busy?'Loading…':times.length?'Choose a time':'No times available'}}</option><option v-for="entry in times" :key="entry.start+entry.specialistId" :value="entry.start+'|'+entry.specialistId">{{formatTime.format(new Date(entry.start))}} · {{entry.specialistName}}</option></select></label>
       <AppButton small :disabled="busy || !selected" type="submit">Confirm new time</AppButton>
     </AppForm>

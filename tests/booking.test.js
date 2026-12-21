@@ -14,7 +14,7 @@ import { emailProvider, runJob } from '../apps/api/src/jobs.js'
 import { resendTestRecipients } from '../apps/api/src/providers.js'
 import bcrypt from 'bcryptjs'
 import { seal } from '../apps/api/src/core.js'
-import { Appointment, connect, Integration, Job, Lock, Notice, Payment, Schedule, Service, User } from '../apps/api/src/models.js'
+import { Appointment, connect, Integration, Job, Lock, Notice, Payment, Schedule, Service, Specialist, User } from '../apps/api/src/models.js'
 let mongo, service, person, date
 const api=request(app)
 const path='/api/v1'
@@ -871,5 +871,113 @@ test('configured reminder offsets skip elapsed windows for short-lead appointmen
     expect(jobs.every((job)=>job.payload.offset===1 && +job.nextRun===+appointment.start-3_600_000)).toBe(true)
   } finally {
     config.reminderHours=prior
+  }
+})
+
+test('creating a studio booking retries a bulk write conflict and confirms only once',async()=>{
+  const admin=await signInFixture('admin')
+  const [time]=await times()
+  const previous=config.adminWrites
+  config.adminWrites=true
+  const insert=vi.spyOn(Lock,'insertMany').mockRejectedValueOnce(Object.assign(new Error('Write conflict'),{
+    name:'MongoBulkWriteError',code:112
+  }))
+  try {
+    const endpoint=path+'/admin/appointments'
+    const input={serviceId:service._id,specialistId:person._id,start:time.start,contact}
+    const body={...input,paymentReceived:'deposit',receivedAmountKobo:93750}
+    const submit=(details)=>api.post(endpoint).set({...headers(),...admin.auth}).send(details)
+    await submit(input).expect(400)
+    await submit({...body,receivedAmountKobo:1}).expect(409)
+    const key=headers()
+    const create=()=>api.post(endpoint).set({...key,...admin.auth}).send(body).expect(201)
+    const {body:created}=await create()
+    expect(created.status).toBe('confirmed')
+    expect(created.balancePaidAt).toBeUndefined()
+    expect(insert).toHaveBeenCalledTimes(2)
+    expect((await create()).body._id).toBe(created._id)
+    expect(await Appointment.countDocuments({specialist:person._id,start:time.start,status:'confirmed'})).toBe(1)
+    expect(await Lock.countDocuments({appointmentId:created._id,expiresAt:null})).toBe(created.snapshot.durationMinutes/15)
+    expect(await Job.countDocuments({key:'confirmation:'+created._id+':'+created.version})).toBe(1)
+    expect(await Payment.countDocuments({appointment:created._id,provider:'studio',status:'paid',amountKobo:93750})).toBe(1)
+    await submit(body).expect(409)
+
+    const [next]=await times()
+    const full=(await submit({...body,start:next.start,paymentReceived:'full',receivedAmountKobo:375000}).expect(201)).body
+    expect(full.balancePaidAt).toBeTruthy()
+    expect(await Payment.countDocuments({appointment:full._id,provider:'studio',status:'paid',amountKobo:375000})).toBe(1)
+    const list=(await api.get(endpoint).query({appointment:full._id}).set(admin.auth).expect(200)).body.items
+    expect(list[0]).toMatchObject({paymentProvider:'studio',paymentStatus:'paid',balancePaidAt:full.balancePaidAt})
+
+    await api.post(endpoint+'/'+created._id+'/cancel').set({...headers(),...admin.auth}).send({}).expect(200)
+    await api.post(endpoint+'/'+created._id+'/refund').set({...headers(),...admin.auth}).send({}).expect(409)
+    expect(await Job.countDocuments({key:'refund:studio-'+created._id})).toBe(0)
+  } finally {
+    insert.mockRestore()
+    config.adminWrites=previous
+  }
+})
+
+test('appointment views filter by inclusive Lagos dates before pagination',async()=>{
+  const admin=await signInFixture('admin')
+  const fixture=(status,iso)=>({status,start:new Date(iso)})
+  const [,opening,current,expired,closing]=await Appointment.create([
+    fixture('completed','2030-06-10T22:59:59.999Z'),
+    fixture('cancelled','2030-06-10T23:00:00.000Z'),
+    fixture('confirmed','2030-06-11T12:00:00.000Z'),
+    {...fixture('pending_payment','2030-06-11T14:00:00.000Z'),holdExpiresAt:new Date(0)},
+    fixture('payment_review','2030-06-11T22:59:59.999Z'),
+    fixture('no_show','2030-06-11T23:00:00.000Z')
+  ])
+  const get=(query)=>api.get(path+'/admin/appointments').set(admin.auth).query(query)
+  const range={from:'2030-06-11',to:'2030-06-11'}
+  const active=(await get(range).expect(200)).body
+  expect(active.items.map(({_id})=>_id)).toEqual([current.id])
+  const history=(await get({...range,status:'history'}).expect(200)).body
+  expect(history.items.map(({_id})=>_id)).toEqual([opening.id,expired.id,closing.id])
+  const all=(await get({...range,status:'all',page:2,limit:2}).expect(200)).body
+  expect(all.total).toBe(4)
+  expect(all.items.map(({_id})=>_id)).toEqual([expired.id,closing.id])
+  await get({from:'2030-06-12',to:'2030-06-11'}).expect(400)
+  await get({from:'2030-06-31'}).expect(400)
+})
+
+test('services can be created, booked and restored without a category and assigned later',async()=>{
+  const admin=await signInFixture('admin')
+  const previous=config.adminWrites
+  config.adminWrites=true
+  const auth=()=>({...headers(),...admin.auth})
+  try {
+    const endpoint=path+'/admin/services'
+    const input={name:'Standalone Fixture',description:'A service without a category',priceKobo:100000,durationMinutes:30}
+    const item=(await api.post(endpoint).set(auth()).send(input).expect(201)).body
+    expect(item.category).toBeUndefined()
+    const record=endpoint+'/'+item._id
+    const edit=(body)=>api.patch(record).set(auth()).send(body)
+    const listed=async (query={})=>(await api.get(path+'/services').query(query).expect(200)).body.map(({_id})=>_id)
+    const view=path+'/services/'+item.slug
+    expect(await listed()).toContain(item._id)
+    expect(await listed({category:'grooming'})).not.toContain(item._id)
+    await api.get(view).expect(200)
+
+    const category=(await edit({category:service.category}).expect(200)).body.category
+    expect(category).toBe(service.category)
+    expect((await edit({description:'Description updated'}).expect(200)).body.category).toBe(category)
+    expect(await listed({category:'grooming'})).toContain(item._id)
+    expect((await edit({category:null}).expect(200)).body.category).toBeNull()
+    await api.delete(record).set(auth()).expect(200)
+    await api.get(view).expect(404)
+    await edit({active:true}).expect(200)
+    await api.get(view).expect(200)
+    expect(await listed()).toContain(item._id)
+
+    await Specialist.updateOne({_id:person._id},{$addToSet:{services:item._id}})
+    const slots=(await api.get(path+'/availability').query({serviceId:item._id,specialistId:person._id,date}).expect(200)).body
+    expect(slots.length).toBeGreaterThan(0)
+    const {body:held}=await hold(slots[0].start,{serviceId:item._id}).expect(201)
+    expect(held.service).toBe(item._id)
+    await api.post(path+'/appointments/'+held._id+'/release').set(headers(held.guestToken)).expect(200)
+  } finally {
+    config.adminWrites=previous
   }
 })

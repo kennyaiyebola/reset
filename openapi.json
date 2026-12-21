@@ -2537,7 +2537,7 @@
                     "type": "string"
                   },
                   "category": {
-                    "type": "string",
+                    "type": ["string", "null"],
                     "pattern": "^[a-fA-F0-9]{24}$"
                   },
                   "priceKobo": {
@@ -2556,7 +2556,6 @@
                 "required": [
                   "name",
                   "description",
-                  "category",
                   "priceKobo",
                   "durationMinutes"
                 ]
@@ -2645,7 +2644,8 @@
                     "type": "string"
                   },
                   "category": {
-                    "type": "string",
+                    "type": ["string", "null"],
+                    "description": "Set to null to remove the category. Omit to keep the current category.",
                     "pattern": "^[a-fA-F0-9]{24}$"
                   },
                   "priceKobo": {
@@ -3126,12 +3126,24 @@
           {
             "name": "status",
             "in": "query",
-            "description": "Filter by booking status. Active includes confirmed bookings and current deposit holds. Expired includes holds that have passed their deadline.",
+            "description": "Active includes confirmed bookings and unexpired holds. History includes completed, cancelled, expired and no-show bookings, plus payments requiring review.",
             "schema": {
               "type": "string",
-              "enum": ["all", "active", "completed", "cancelled", "expired", "no_show", "payment_review"],
-              "default": "all"
+              "enum": ["all", "active", "history", "completed", "cancelled", "expired", "no_show", "payment_review"],
+              "default": "active"
             }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "First scheduled appointment date to include in Africa/Lagos.",
+            "schema": {"type": "string", "format": "date"}
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Last scheduled appointment date to include in Africa/Lagos.",
+            "schema": {"type": "string", "format": "date"}
           },
           {
             "name": "page",
@@ -3227,7 +3239,8 @@
         }
       },
       "post": {
-        "summary": "Create a confirmed studio booking",
+        "summary": "Record payment received by staff and confirm a studio booking",
+        "description": "Records an offline payment and does not charge the customer. The booking is confirmed only when the recorded amount matches the current deposit or full price.",
         "security": [
           {
             "Bearer": []
@@ -3250,7 +3263,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Booking"
+                "$ref": "#/components/schemas/StudioBooking"
               }
             }
           }
@@ -5384,7 +5397,7 @@
             "type": "string"
           },
           "category": {
-            "type": "string",
+            "type": ["string", "null"],
             "pattern": "^[a-fA-F0-9]{24}$"
           },
           "priceKobo": {
@@ -5405,7 +5418,6 @@
           "slug",
           "name",
           "description",
-          "category",
           "priceKobo",
           "durationMinutes",
           "active"
@@ -5645,6 +5657,19 @@
           "start",
           "serviceId",
           "contact"
+        ]
+      },
+      "StudioBooking": {
+        "allOf": [
+          {"$ref": "#/components/schemas/Booking"},
+          {
+            "type": "object",
+            "properties": {
+              "paymentReceived": {"type": "string", "enum": ["deposit", "full"]},
+              "receivedAmountKobo": {"type": "integer", "minimum": 1}
+            },
+            "required": ["paymentReceived", "receivedAmountKobo"]
+          }
         ]
       },
       "Policy": {

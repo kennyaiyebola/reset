@@ -23,7 +23,7 @@ function fits(schedule,date,weekday,start,end) {
 }
 async function options(serviceId,specialistId,session) {
   const service = await Service.findOne({_id:serviceId,active:true}).session(session)
-  if (!service || !await Category.exists({_id:service.category,active:true}).session(session)) throw missing()
+  if (!service || (service.category && !await Category.exists({_id:service.category,active:true}).session(session))) throw missing()
   const specialists = await Specialist.find({active:true,services:serviceId,...(specialistId ? {_id:specialistId} : {})}).sort({_id:1}).session(session)
   const schedules = await Schedule.find({specialist:{$in:specialists.map((entry)=>entry.id)}}).session(session)
   return {service,specialists,schedules:new Map(schedules.map((entry)=>[String(entry.specialist),entry]))}
@@ -98,18 +98,29 @@ export async function createBooking(input,user,session,studio=false) {
   const {service,available} = await candidates({...input,date:localDate(start)},session,null,null,studio)
   const time = available.find((entry)=>+entry.start===+start)
   if (!time) throw conflict()
+  const depositKobo=Math.round(service.priceKobo*depositRate/100)
+  const paidInFull=studio && input.paymentReceived==='full'
+  const receivedAmountKobo=paidInFull?service.priceKobo:depositKobo
+  if (studio && input.receivedAmountKobo!==receivedAmountKobo) {
+    throw problem(409,'payment_amount_changed','The service price has changed. Refresh the page and confirm the updated amount before booking.')
+  }
   const guestToken = !user || studio ? secret() : null
   const appointment = new Appointment({
     _id:new mongoose.Types.ObjectId(),customer:studio?null:user?.sub,contact:input.contact,
     specialist:time.specialistId,service:service.id,start,end:time.end,status:studio?'confirmed':'pending_payment',
-    snapshot:{name:service.name,priceKobo:service.priceKobo,depositKobo:Math.round(service.priceKobo*depositRate/100),durationMinutes:service.durationMinutes},
+    snapshot:{name:service.name,priceKobo:service.priceKobo,depositKobo,durationMinutes:service.durationMinutes},
+    balancePaidAt:paidInFull?new Date():undefined,
     holdExpiresAt:studio?null:new Date(Date.now()+minutes(15)),
     guestHash:guestToken?digest(guestToken):null,guestExpiresAt:guestToken?new Date(+time.end+hours(24*30)):null
   })
   await acquire(appointment,session,appointment.holdExpiresAt)
   await appointment.save({session})
   if (studio) {
-    await audit(user,'appointment.create',appointment,session)
+    await Payment.create([{
+      appointment:appointment.id,reference:'studio-'+appointment.id,amountKobo:receivedAmountKobo,
+      currency:'NGN',provider:'studio',status:'paid'
+    }],{session})
+    await audit(user,'appointment.create',appointment,session,{paymentReceived:input.paymentReceived,amountKobo:receivedAmountKobo})
     await bookingJobs(appointment,'confirmation',session)
   }
   return {...appointmentView(appointment),guestToken:studio?undefined:guestToken}

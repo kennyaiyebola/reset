@@ -14,7 +14,10 @@ test('responsive public menu and mock guest checkout',async({page})=>{
   await expect(page.getByText('Demo payments only.')).toBeVisible()
   const date=new Date(Date.now()+4*86400_000)
   if(new Intl.DateTimeFormat('en',{timeZone:timezone,weekday:'short'}).format(date)==='Sun') date.setUTCDate(date.getUTCDate()+1)
-  await page.getByLabel('Date',{exact:true}).fill(new Intl.DateTimeFormat('sv-SE',{timeZone:timezone,dateStyle:'short'}).format(date))
+  await page.getByRole('button',{name:/^Date /}).click()
+  await page.getByRole('dialog',{name:'Date'}).getByRole('button',{
+    name:new Intl.DateTimeFormat('en-NG',{timeZone:timezone,dateStyle:'full'}).format(date),exact:true
+  }).click()
   await page.getByRole('radio').first().check()
   await page.getByLabel('Name',{exact:true}).fill('Fictional Visitor')
   await page.getByLabel('Email',{exact:true}).fill('visitor-'+randomUUID()+'@example.test')
@@ -152,28 +155,49 @@ for (const providerStatus of ['release','abandoned','failed','paid']) test('sepa
   }
 })
 
-test('admin can filter appointments and see an empty view',async({page})=>{
+test('admin defaults to active appointments and can filter history by date',async({page})=>{
   const start=new Date(Date.now()+86400_000).toISOString()
+  const rangeDate=new Intl.DateTimeFormat('sv-SE',{timeZone:timezone,dateStyle:'short'}).format(new Date(start))
+  const dayLabel=new Intl.DateTimeFormat('en-NG',{timeZone:timezone,dateStyle:'full'}).format(new Date(start))
   const snapshot={name:'Demo Haircut',durationMinutes:30,priceKobo:400000,depositKobo:100000}
   const item={_id:'000000000000000000000001',start,status:'confirmed',snapshot,contact:{name:'Demo Visitor',email:'visitor@example.test'}}
   await page.route('**/api/v1/**',async (route)=>{
     const url=new URL(route.request().url())
     if(url.pathname.endsWith('/auth/refresh')) return route.fulfill({json:{user:{id:'demo-admin',role:'admin',name:'Demo Admin'},accessToken:'fixture'}})
     if(url.pathname.endsWith('/admin/appointments')) {
-      const items=url.searchParams.get('status')==='cancelled'?[]:[item]
+      const items=['cancelled','history'].includes(url.searchParams.get('status'))?[]:[item]
       return route.fulfill({json:{items,total:items.length,page:1,limit:25}})
     }
     return route.fulfill({json:{items:[],writable:false}})
   })
   await page.goto('/admin/appointments')
-  const filters=page.getByRole('navigation',{name:'Appointment status'})
-  await expect(filters.getByRole('link',{name:'All appointments'})).toHaveAttribute('aria-current','page')
+  const filters=page.getByRole('group',{name:'Appointment filters'})
+  const view=filters.getByRole('combobox')
+  await expect(view).toHaveValue('active')
+  await expect(filters.getByRole('button',{name:'From date Choose date'})).toBeVisible()
+  await expect(filters.getByRole('button',{name:'To date Choose date'})).toBeVisible()
   await expect(page.getByRole('heading',{name:'Demo Visitor'})).toBeVisible()
   await expect(page.getByText('Demo Haircut',{exact:true})).toBeVisible()
-  await filters.getByRole('link',{name:'Cancelled'}).click()
-  await expect(filters.getByRole('link',{name:'Cancelled'})).toHaveAttribute('aria-current','page')
+  await view.selectOption('history')
+  await expect(view).toHaveValue('history')
   await expect(page.getByText('No appointments in this view.')).toBeVisible()
-  await filters.getByRole('link',{name:'Active'}).click()
+  for (const [label,key] of [['From date','from'],['To date','to']]) {
+    await filters.getByRole('button',{name:label+' Choose date'}).click()
+    const picker=page.getByRole('dialog',{name:label,exact:true})
+    const request=page.waitForRequest((req)=>{
+      const url=new URL(req.url())
+      return url.pathname.endsWith('/admin/appointments') && url.searchParams.get(key)===rangeDate
+    })
+    await picker.getByRole('button',{name:dayLabel,exact:true}).click()
+    await request
+    await expect(picker).toBeHidden()
+  }
+  await expect(page).toHaveURL(new RegExp('from='+rangeDate+'.*to='+rangeDate))
+  await filters.getByRole('button',{name:'Clear dates'}).click()
+  await expect(page).toHaveURL(/\/admin\/appointments\?status=history$/)
+  await view.selectOption('all')
+  await expect(page.getByText('Includes active bookings and the full appointment history', {exact:false})).toBeVisible()
+  await view.selectOption('active')
   await expect(page.getByRole('heading',{name:'Demo Visitor'})).toBeVisible()
   await expect(page.getByText('Demo Haircut',{exact:true})).toBeVisible()
 })

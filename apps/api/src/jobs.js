@@ -64,6 +64,13 @@ async function mail(job,reminderAt) {
     to=appointment.contact.email
     subject=job.type==='reminder'?(job.payload.offset===2?'Your Reset appointment is in two hours':job.payload.offset && job.payload.offset!==24?'Your Reset appointment is coming up':'Your Reset appointment is tomorrow'):subjects[job.type]
     text=subject+'\n'+appointment.snapshot.name+' · '+when.format(appointment.start)+' WAT'
+    if (job.type==='confirmation') {
+      const studioPayment=await Payment.findOne({appointment:id,provider:'studio',status:'paid'},'amountKobo').lean()
+      if (studioPayment) {
+        const paid=studioPayment.amountKobo
+        text+='\n'+money(paid)+' recorded at booking · '+money(appointment.snapshot.priceKobo-paid)+' balance at booking'
+      }
+    }
     if (job.type==='deposit') text+='\n'+money(appointment.snapshot.depositKobo)
     if (job.type==='refund-pending' && !await Payment.exists({reference:job.payload.reference,status:'refund_pending'})) return
     if (job.type==='refund-pending') text+='\nYour deposit refund is being processed. We will confirm when it is complete.'
@@ -137,7 +144,7 @@ async function finishRefund(payment,refundId) {
   })
 }
 async function refund(job) {
-  const payment=await Payment.findOne({reference:job.payload.reference,status:'refund_pending'})
+  const payment=await Payment.findOne({reference:job.payload.reference,status:'refund_pending',provider:{$in:['mock','paystack']}})
   if (!payment) return
   const verifyOnly=job.type==='verify-refund'
   if (verifyOnly && payment.provider!=='paystack') return

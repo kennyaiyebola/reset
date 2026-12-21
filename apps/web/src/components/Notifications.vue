@@ -3,6 +3,7 @@ defineOptions({name:'NotificationCenter'})
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { formatDate, request, session } from '../api.js'
+import AppCheckbox from './AppCheckbox.vue'
 
 const props=defineProps({compact:Boolean})
 const account=session()
@@ -102,7 +103,7 @@ onUnmounted(()=>{sequence++;clearInterval(timer)})
     <p v-if="!active"><RouterLink class="text-link" to="/login">Sign in</RouterLink> to see your notifications.</p>
     <template v-else>
       <div class="actions">
-        <label><input v-model="unreadOnly" type="checkbox" @change="filter"> Unread only</label>
+        <AppCheckbox v-model="unreadOnly" @change="filter">Unread only</AppCheckbox>
         <button v-if="result?.unreadCount" type="button" class="text-link" :disabled="saving" @click="read()">Mark all read</button>
       </div>
       <p v-if="loading" role="status">Loading notifications…</p>
