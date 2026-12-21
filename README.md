@@ -1,6 +1,6 @@
 # Reset Studio
 
-Reset is a full-stack portfolio project for a fictional grooming and wellness studio in Abuja, Nigeria. It demonstrates service discovery, transactional appointment booking, deposit verification, customer self-service, and studio administration.
+Reset is a full-stack portfolio project for a fictional grooming and wellness studio in Nigeria. It demonstrates service discovery, transactional appointment booking, deposit verification, customer self-service, and studio administration.
 
 ## Explore the demo
 

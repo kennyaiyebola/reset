@@ -1,4 +1,4 @@
-export const studioLocation = 'Abuja, Nigeria'
+export const studioLocation = 'Nigeria'
 export const timezone = 'Africa/Lagos'
 export const depositRate = 25
 export const catalogue = [
